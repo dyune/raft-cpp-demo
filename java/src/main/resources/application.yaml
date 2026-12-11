@@ -1,3 +1,14 @@
 spring:
   application:
     name: raft-cli
+
+raft:
+  nodes: 3
+  seed: 42
+  heartbeat-ms: 40
+  election-min-ms: 250
+  election-max-ms: 500
+  client-timeout-ms: 2000
+  latency-ms: 5
+  jitter-ms: 0
+  loss-percent: 0

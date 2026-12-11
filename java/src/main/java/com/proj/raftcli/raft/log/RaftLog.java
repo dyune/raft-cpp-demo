@@ -15,40 +15,16 @@ public class RaftLog {
     }
 
     public boolean hasMatchingPrevEntry(int prevIdx, int prevTerm) {
-        // TODO: Implement AE failure from leader side
-        if (prevIdx == 0) {
-            return prevTerm == 0;
-        }
-
-        if (prevIdx > entries.size()) {
-            return false;
-        }
-
-        return entries.get(prevIdx - 1).term() == prevTerm;
+        return prevIdx >= 0 && prevIdx <= lastIndex() && termAt(prevIdx) == prevTerm;
     }
 
-    public int firstConflictingOrEmptyEntry(List<LogEntry> ae, int prevLogIdx) {
-        int startIdx = prevLogIdx + 1;
-
-        for (int i = 0; i < ae.size(); i++) {
-            int raftIdx = startIdx + i;
-            int arrIdx = raftIdx - 1;
-
-            // Our log is shorter than the leader's, automatically append
-            if (arrIdx >= entries.size()) {
-                return raftIdx;
-            }
-
-            LogEntry fromAe = ae.get(arrIdx);
-            LogEntry fromLog = entries.get(arrIdx);
-
-            // Conflict
-            if (fromAe.term() != fromLog.term() || fromAe.mutation() != fromLog.mutation()) {
+    public int firstConflictingOrEmptyEntry(List<LogEntry> incoming, int prevLogIdx) {
+        for (int offset = 0; offset < incoming.size(); offset++) {
+            int raftIdx = prevLogIdx + 1 + offset;
+            if (raftIdx > lastIndex() || !entries.get(raftIdx - 1).equals(incoming.get(offset))) {
                 return raftIdx;
             }
         }
-
-        // No conflict
         return -1;
     }
 

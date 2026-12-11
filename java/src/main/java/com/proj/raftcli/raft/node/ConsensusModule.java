@@ -2,178 +2,321 @@ package com.proj.raftcli.raft.node;
 
 import com.proj.raftcli.raft.entities.config.RunConfig;
 import com.proj.raftcli.raft.log.LogEntry;
+import com.proj.raftcli.raft.log.Mutation;
 import com.proj.raftcli.raft.log.RaftLog;
+import com.proj.raftcli.raft.rpc.Envelope;
 import com.proj.raftcli.raft.rpc.RPC;
-import com.proj.raftcli.raft.rpc.RpcDTO.*;
+import com.proj.raftcli.raft.rpc.RpcDTO;
+import com.proj.raftcli.raft.rpc.RpcDTO.AppendEntries;
+import com.proj.raftcli.raft.rpc.RpcDTO.AppendEntriesResult;
+import com.proj.raftcli.raft.rpc.RpcDTO.RequestVote;
+import com.proj.raftcli.raft.rpc.RpcDTO.VoteResult;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.random.RandomGenerator;
 
-import static java.util.Objects.requireNonNull;
+import static com.proj.raftcli.raft.node.ClientResult.Status.COMMITTED;
+import static com.proj.raftcli.raft.node.ClientResult.Status.NOT_LEADER;
+import static com.proj.raftcli.raft.node.ClientResult.Status.TIMED_OUT;
+import static com.proj.raftcli.raft.node.ClientResult.Status.UNAVAILABLE;
 
-public class ConsensusModule {
+final class ConsensusModule {
+    private static final int APPEND_BATCH_SIZE = 64;
 
-    // Immutables
-    private final int id;
-    private final RPC rpc;
-
-    // Mutable states
-    private int term;
-    private NodeRole role;
-    private final ArrayList<Integer> peers;
-    private final RaftLog log;
-    private long electionDeadlineMs;
-    private long heartbeatDeadlineMs;
-
-    // Voting variables
-    private int votesReceived = 0;
-    private Integer votedFor = null;
-
-    private final RunConfig config;
-
-    public ConsensusModule(
-        int id,
-        List<Integer> peers,
-        RunConfig config,
-        RPC rpc
-    ) {
-        this.id = id;
-        this.rpc = requireNonNull(rpc, "rpc");
-        this.config = requireNonNull(config, "config");
-        this.peers = new ArrayList<>(requireNonNull(peers, "peers"));
-        this.log = new RaftLog();
-        this.term = 0;
-        this.role = NodeRole.FOLLOWER;
-        resetElectionTimer(time());
+    // Retained by the simulated node across crashes.
+    static final class StoredState {
+        final RaftLog log = new RaftLog();
+        int term;
+        Integer votedFor;
+        int commitIndex;
     }
 
-    private void handleVoteResult(VoteResult res) {
-        if (res.term() > term) {
-            becomeFollower(term);
+    private static final class Progress {
+        int nextIndex;
+        int matchIndex;
+
+        Progress(int nextIndex) {
+            this.nextIndex = nextIndex;
+        }
+    }
+
+    private record PendingOperation(
+            String readKey, long deadline, CompletableFuture<ClientResult> result
+    ) {}
+
+    private final int id;
+    private final Set<Integer> peers;
+    private final int majority;
+    private final RunConfig config;
+    private final RPC rpc;
+    private final RandomGenerator random;
+    private final StoredState state;
+    private final Set<Integer> votes = new HashSet<>();
+    private final Map<Integer, Progress> replication = new HashMap<>();
+    private final Map<Integer, PendingOperation> pending = new HashMap<>();
+    private final Map<String, String> values = new HashMap<>();
+
+    private NodeRole role = NodeRole.FOLLOWER;
+    private Integer leaderId;
+    private int lastApplied;
+    private long electionDeadline;
+    private long heartbeatDeadline;
+
+    ConsensusModule(
+            int id, Set<Integer> peers, RunConfig config, RPC rpc,
+            RandomGenerator random, StoredState state
+    ) {
+        this.id = id;
+        this.peers = peers;
+        this.majority = (peers.size() + 1) / 2 + 1;
+        this.config = config;
+        this.rpc = rpc;
+        this.random = random;
+        this.state = state;
+        applyCommitted();
+        resetElectionTimer();
+    }
+
+    void tick() {
+        long now = nowMs();
+        pending.values().removeIf(operation -> {
+            if (now < operation.deadline()) {
+                return false;
+            }
+            operation.result().complete(ClientResult.withStatus(TIMED_OUT));
+            return true;
+        });
+
+        if (role == NodeRole.LEADER) {
+            if (now >= heartbeatDeadline) {
+                replicate();
+            }
+        } else if (now >= electionDeadline) {
+            startElection();
+        }
+    }
+
+    void receive(Envelope envelope) {
+        int from = envelope.from();
+        if (!peers.contains(from)) {
             return;
         }
+        RpcDTO message = envelope.message();
+        if (message.term() > state.term) {
+            becomeFollower(message.term());
+        }
+        switch (message) {
+            case RequestVote request -> rpc.send(from, vote(request));
+            case VoteResult result -> recordVote(from, result);
+            case AppendEntries request -> rpc.send(from, append(request));
+            case AppendEntriesResult result -> recordAppend(from, result);
+        }
+    }
 
-        if (res.voteGranted()) {
-            votesReceived++;
-            if (votesReceived >= (peers.size() / 2 + 1)) {
+    void submit(Mutation mutation, String readKey, CompletableFuture<ClientResult> result) {
+        if (role != NodeRole.LEADER) {
+            result.complete(ClientResult.withStatus(NOT_LEADER));
+            return;
+        }
+        state.log.append(new LogEntry(state.term, mutation));
+        pending.put(state.log.lastIndex(), new PendingOperation(
+                readKey, nowMs() + config.clientTimeoutMs(), result));
+        advanceCommit();
+    }
+
+    NodeStatus status() {
+        return new NodeStatus(id, true, role, state.term, leaderId,
+                state.log.lastIndex(), state.commitIndex, lastApplied, values);
+    }
+
+    void stop() {
+        failPending(UNAVAILABLE);
+    }
+
+    private void startElection() {
+        role = NodeRole.CANDIDATE;
+        leaderId = null;
+        state.term++;
+        state.votedFor = id;
+        resetElectionTimer();
+        votes.clear();
+        votes.add(id);
+        if (votes.size() >= majority) {
+            becomeLeader();
+            return;
+        }
+        var request = new RequestVote(state.term, id, state.log.lastIndex(), state.log.lastTerm());
+        peers.forEach(peer -> rpc.send(peer, request));
+    }
+
+    private VoteResult vote(RequestVote request) {
+        boolean canVote = state.votedFor == null || state.votedFor == request.candidateId();
+        boolean upToDate = request.lastLogTerm() > state.log.lastTerm()
+                || (request.lastLogTerm() == state.log.lastTerm()
+                && request.lastLogIndex() >= state.log.lastIndex());
+        boolean granted = request.term() == state.term && canVote && upToDate;
+        if (granted) {
+            state.votedFor = request.candidateId();
+            resetElectionTimer();
+        }
+        return new VoteResult(state.term, granted);
+    }
+
+    private void recordVote(int from, VoteResult result) {
+        if (role == NodeRole.CANDIDATE && result.term() == state.term && result.voteGranted()) {
+            votes.add(from);
+            if (votes.size() >= majority) {
                 becomeLeader();
             }
         }
     }
 
-    private VoteResult handleVoteRequest(RequestVote req) {
-        if (req.term() < term) {
-            return new VoteResult(term, false);
+    private void becomeFollower(int term) {
+        if (term > state.term) {
+            state.term = term;
+            state.votedFor = null;
         }
-
-        if (req.term() > term) {
-            becomeFollower(req.term());
-            votedFor = null;
-            votesReceived = 0;
-        }
-
-        boolean canVote = votedFor == null || votedFor == req.candidateId();
-
-        boolean logUpToDate =
-            req.lastLogTerm() > log.lastTerm() ||
-                (req.lastLogTerm() == log.lastTerm() && req.lastLogIndex() >= log.lastIndex());
-
-        boolean granted = canVote && logUpToDate;
-
-        if (granted) {
-            votedFor = req.candidateId();
-            resetElectionTimer(time());
-        }
-
-        return new VoteResult(term, granted);
-    }
-
-    private AppendEntriesResult handleAppendEntriesRequest(AppendEntries req) {
-        if (req.term() < term) {
-            return new AppendEntriesResult(term, false);
-        }
-
-        else if (!log.hasMatchingPrevEntry(req.prevLogIdx(), req.prevLogTerm())) {
-            return new AppendEntriesResult(term, false);
-        }
-
-
-        return null;
-    }
-
-    private void handleAppendEntriesResult(AppendEntriesResult res) {
-        if (res.term() > term) {
-            becomeFollower(res.term());
-        }
-
-        /*
-        * handling AE retry logic to reach 0, 0 base case
-        * prevLogIndex = nextIndex[followerId] - 1;
-          prevLogTerm = prevLogIndex == 0 ? 0 : log.get(prevLogIndex - 1).term();
-        *
-        * */
-    }
-
-    private void startElection() {
-        role = NodeRole.CANDIDATE;
-        term++;
-        votedFor = id;
-        votesReceived = 1;
-
-        resetElectionTimer(time());
-        RequestVote req = new RequestVote(term, id, log.lastIndex(), log.lastTerm());
-
-        for (int peer : peers) {
-            rpc.requestVote(peer, req);
-        }
-    }
-
-    private void appendEntries() {
-
-    }
-
-    private void sendHeartbeats() {
-        resetHeartbeatDeadline();
-        for (int peer: peers) {
-            Heartbeat hb = new Heartbeat(term);
-            rpc.sendHeartbeat(peer, hb);
-        }
-    }
-
-    private void becomeFollower(int newTerm) {
         role = NodeRole.FOLLOWER;
-        term = newTerm;
+        leaderId = null;
+        votes.clear();
+        replication.clear();
+        failPending(UNAVAILABLE);
+        resetElectionTimer();
     }
 
     private void becomeLeader() {
         role = NodeRole.LEADER;
-        sendHeartbeats();
+        leaderId = id;
+        int nextIndex = state.log.lastIndex() + 1;
+        peers.forEach(peer -> replication.put(peer, new Progress(nextIndex)));
+        state.log.append(new LogEntry(state.term, new Mutation.NoOp()));
+        advanceCommit();
+        replicate();
     }
 
-    /**
-     * Checks time, determines if heartbeat or election must be done
-     */
-    public void tick() {
-        if (role == NodeRole.LEADER) {
-            if (heartbeatTimeout(time())) {
-                sendHeartbeats();
+    private void replicate() {
+        heartbeatDeadline = nowMs() + config.heartbeatMs();
+        replication.forEach((peer, progress) -> {
+            int previousIndex = progress.nextIndex - 1;
+            int end = Math.min(progress.nextIndex + APPEND_BATCH_SIZE, state.log.lastIndex() + 1);
+            rpc.send(peer, new AppendEntries(state.term, id, previousIndex,
+                    state.log.termAt(previousIndex), state.commitIndex,
+                    state.log.spliceEntries(progress.nextIndex, end)));
+        });
+    }
+
+    private AppendEntriesResult append(AppendEntries request) {
+        int previousIndex = request.prevLogIdx();
+        if (request.term() < state.term) {
+            return rejectAppend(previousIndex, 0);
+        }
+        if (role != NodeRole.FOLLOWER) {
+            becomeFollower(request.term());
+        }
+        leaderId = request.leaderId();
+        resetElectionTimer();
+
+        if (!state.log.hasMatchingPrevEntry(previousIndex, request.prevLogTerm())) {
+            return rejectAppend(previousIndex, Math.min(previousIndex, state.log.lastIndex() + 1));
+        }
+
+        int conflict = state.log.firstConflictingOrEmptyEntry(request.entries(), previousIndex);
+        if (conflict != -1) {
+            if (conflict <= state.commitIndex) {
+                return rejectAppend(previousIndex, 0);
             }
-        } else if (role == NodeRole.CANDIDATE ) {
-            if (electionTimeout(time())) {
-                startElection();
+            state.log.truncateFrom(conflict);
+            request.entries().subList(conflict - previousIndex - 1, request.entries().size())
+                    .forEach(state.log::append);
+        }
+
+        int matchedIndex = previousIndex + request.entries().size();
+        commitThrough(Math.min(request.leaderCommitIdx(), matchedIndex));
+        return new AppendEntriesResult(state.term, true, previousIndex, matchedIndex, 0);
+    }
+
+    private AppendEntriesResult rejectAppend(int previousIndex, int nextIndexHint) {
+        return new AppendEntriesResult(state.term, false, previousIndex, 0, nextIndexHint);
+    }
+
+    private void recordAppend(int from, AppendEntriesResult result) {
+        if (role != NodeRole.LEADER || result.term() != state.term) {
+            return;
+        }
+
+        Progress progress = replication.get(from);
+        if (result.success()) {
+            progress.matchIndex = Math.max(progress.matchIndex, result.matchIndex());
+            progress.nextIndex = Math.max(progress.nextIndex, progress.matchIndex + 1);
+            advanceCommit();
+        } else if (result.prevLogIdx() == progress.nextIndex - 1
+                && result.prevLogIdx() > progress.matchIndex) {
+            // A delayed rejection cannot undo an acknowledged prefix.
+            progress.nextIndex = Math.max(progress.matchIndex + 1, result.nextIndexHint());
+        }
+    }
+
+    private void advanceCommit() {
+        int index = state.log.lastIndex();
+        if (majority > 1) {
+            int[] matches = replication.values().stream()
+                    .mapToInt(progress -> progress.matchIndex).sorted().toArray();
+            // The leader counts as one copy. Pick the highest index held by enough followers.
+            index = matches[matches.length - (majority - 1)];
+        }
+        if (index > state.commitIndex && state.log.termAt(index) == state.term) {
+            commitThrough(index);
+        }
+    }
+
+    private void commitThrough(int index) {
+        if (index > state.commitIndex) {
+            state.commitIndex = index;
+            applyCommitted();
+        }
+    }
+
+    private void applyCommitted() {
+        while (lastApplied < state.commitIndex) {
+            int index = lastApplied + 1;
+            switch (state.log.entryAt(index).orElseThrow().mutation()) {
+                case Mutation.Set set -> values.put(set.key(), set.value());
+                case Mutation.Delete delete -> values.remove(delete.key());
+                case Mutation.NoOp ignored -> { }
+            }
+            lastApplied = index;
+            PendingOperation operation = pending.remove(index);
+            if (operation != null) {
+                completeApplied(operation);
             }
         }
     }
 
-    private boolean electionTimeout(long time) { return time >= electionDeadlineMs && role == NodeRole.FOLLOWER; }
+    private void completeApplied(PendingOperation operation) {
+        if (nowMs() >= operation.deadline()) {
+            operation.result().complete(ClientResult.withStatus(TIMED_OUT));
+            return;
+        }
+        String value = operation.readKey() == null ? null : values.get(operation.readKey());
+        operation.result().complete(new ClientResult(COMMITTED, Optional.ofNullable(value)));
+    }
 
-    private boolean heartbeatTimeout(long time) { return time >= heartbeatDeadlineMs && role == NodeRole.LEADER; }
+    private void failPending(ClientResult.Status status) {
+        pending.values().forEach(operation ->
+                operation.result().complete(ClientResult.withStatus(status)));
+        pending.clear();
+    }
 
-    private void resetElectionTimer(long nowMs) { electionDeadlineMs = nowMs + config.electionTimeout(); }
+    private void resetElectionTimer() {
+        electionDeadline = nowMs() + random.nextLong(config.electionMinMs(), config.electionMaxMs());
+    }
 
-    private void resetHeartbeatDeadline() { heartbeatDeadlineMs = time() + config.heartBeatTimeout(); }
-
-    private long time() { return System.nanoTime() / 1_000_000; }
-
-
+    private static long nowMs() {
+        return System.nanoTime() / 1_000_000;
+    }
 }
